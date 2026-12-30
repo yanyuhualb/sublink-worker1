@@ -1,0 +1,72 @@
+name: Sync Sublink releases
+
+on:
+  schedule:
+    - cron: '23 19 * * *' # 03:23 China Standard Time
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-sublink-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'yanyuhualb/sublink-worker1' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      update: ${{ steps.prepare.outputs.update }}
+      tree: ${{ steps.prepare.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: prepare
+        name: Compare latest stable release with local configuration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/sync-release.py
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.prepare.outputs.update == 'true'
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Test and build without deployment credentials
+        if: steps.prepare.outputs.update == 'true'
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
+          node node_modules/vitest/vitest.mjs run
+          node node_modules/wrangler/bin/wrangler.js deploy --dry-run
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.update == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: prepare
+        name: Recreate and match the tested Git tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+        run: python3 -I .github/sync-release.py
+      - name: Push tested release without force
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Sync Sublink Worker $TAG"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/main
+          echo "Published $TAG at $(git rev-parse HEAD)." >> "$GITHUB_STEP_SUMMARY"
